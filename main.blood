@@ -1,0 +1,547 @@
+// Blood Sentinel — a read-only Hook observation-window judge
+// written in Blood, of the blood-grimoire house. One of the
+// Ledger-writing casts of Batch D, and the last of them: it
+// composes the outputs of Blood Hookscan and Blood Emission.
+//
+// The law of this spell, stated in its own house: Sentinel
+// evaluates expected Hook observation windows — when a Hook
+// should have fired, and whether the ledger shows that it did.
+// The composition discipline is the spell: a composed verdict
+// must not claim more than its inputs prove. Every verdict
+// line names the input facts it rests on. A window whose
+// evidence is incomplete renders UNPROVEN, never FIRED or
+// SILENT. The spell never signs. The spell never submits. The
+// spell makes no network request.
+//
+// Usage: blood_sentinel check <windows-file> <evidence...>
+// Evidence files are named on the command line, each one of:
+//   - a Hookscan output (.txt, HOOKSCAN lines): installation
+//     facts — which HookHash an account carries, witnessed at
+//     a ledger;
+//   - an Emission output (.txt, EMISSION lines): emission
+//     facts, joined to a firing by emit_parent;
+//   - a tx response (.json): account-history facts — the
+//     HookExecutions in a transaction's metadata, with the
+//     transaction's hash, ledger, and result.
+//
+// The windows file holds one window per line:
+//   window <id> account=<a> hookhash=<H> from_ledger=<n>
+//        to_ledger=<n> expect=<fired|silent>
+// Blank lines and '#' commentary are allowed.
+//
+// Verdicts:
+//   SENTINEL window=<id> account=<a> verdict=FIRED
+//        evidence=<txhash>@<ledger> result=<r>
+//        return="<text>" emissions=<n> claim=<holds|fails>
+//   SENTINEL window=<id> account=<a> verdict=SILENT
+//        evidence=bracket <h1>@<l1>..<h2>@<l2>
+//        claim=<holds|fails>
+//   SENTINEL window=<id> account=<a> verdict=UNPROVEN
+//        evidence=<what the evidence does and does not show>
+//        claim=unproven
+//   SENTINEL_TOTAL fired=<n> silent=<n> unproven=<n>
+// Exit 0 when every window's claim holds or stands unproven,
+// exit 1 when a verdict contradicts its window's claim, exit 2
+// on a malformed input or usage.
+//
+// The verdict rules, mechanically:
+//   FIRED — at least one HookExecution fact in the evidence
+//     names the window's account and HookHash at a ledger
+//     inside the window. The verdict names that transaction,
+//     its ledger, the HookResult, the decoded return text, and
+//     the emission count joined from Emission output (an
+//     absent Emission input renders emissions=unknown, and the
+//     verdict still stands on the execution fact alone).
+//   SILENT — no matching execution inside the window, and the
+//     evidence brackets the window: one matching execution at
+//     a ledger before the window and one after it, over a
+//     Hookscan-proven installation. Anything weaker is not
+//     silence; it is an absence of evidence.
+//   UNPROVEN — everything else: no installation fact, no
+//     bracketing facts, no in-window facts. UNPROVEN is the
+//     honest verdict, and this spell renders it without
+//     apology.
+//
+// Limits: each input file is refused above 1,048,576 bytes
+// (the house ceiling); at most 16 evidence files per run.
+// Capabilities: Fs reads of the named files and Stdio only.
+
+namespace blood_sentinel
+
+// ---------------------------------------------------------------------
+// Small helpers (the house token shape, as Imprint speaks it).
+// ---------------------------------------------------------------------
+
+priv fn find_sub(s: str, needle: str) -> Option<u64> {
+    if needle.len() == 0 || needle.len() > s.len() { return Option<u64>.None }
+    let i: u64 = 0
+    while i + needle.len() <= s.len() {
+        if s[i..i + needle.len()] == needle { return Option<u64>.Some(i) }
+        i = i + 1
+    }
+    Option<u64>.None
+}
+
+priv fn find_or_end(s: str, needle: str) -> u64 {
+    match find_sub(s, needle) {
+        Option.Some(i) => i,
+        Option.None => s.len(),
+    }
+}
+
+priv fn token_after(line: str, key: str) -> Option<str> {
+    let needle = "${key}="
+    match find_sub(line, needle) {
+        Option.None => Option<str>.None,
+        Option.Some(i) => {
+            let start = i + needle.len()
+            let rest = line[start..line.len()]
+            let sp = find_or_end(rest, " ")
+            Option<str>.Some(rest[0..sp].clone())
+        }
+    }
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i64() }
+    -1
+}
+
+pub fn hex_to_bytes(s: str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 { return Option<Vec<u8>>.None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let hi = hex_val(s.byte(i))
+        let lo = hex_val(s.byte(i + 1))
+        if hi < 0 || lo < 0 { return Option<Vec<u8>>.None }
+        out.push((hi * 16 + lo).to_u8())
+        i = i + 2
+    }
+    Option<Vec<u8>>.Some(out)
+}
+
+/// A Hook return string renders as its ASCII text when every
+/// byte is printable, and as hex:<hex> otherwise.
+pub fn text_render(hex: str) -> str {
+    match hex_to_bytes(hex) {
+        Option.None => "hex:${hex}",
+        Option.Some(bytes) => {
+            let i: u64 = 0
+            while i < bytes.len() {
+                if bytes[i] < 32 || bytes[i] > 126 { return "hex:${hex}" }
+                i = i + 1
+            }
+            bytes.to_str() ?? "hex:${hex}"
+        }
+    }
+}
+
+pub fn parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0 { return Option<u64>.None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return Option<u64>.None }
+        v = v * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    Option<u64>.Some(v)
+}
+
+// ---------------------------------------------------------------------
+// Facts.
+// ---------------------------------------------------------------------
+
+struct ExecFact {
+    account: str,
+    hookhash: str,
+    ledger: u64,
+    result: u64,
+    return_text: str,
+    txhash: str,
+}
+
+struct InstallFact {
+    account: str,
+    hookhash: str,
+}
+
+struct EmissionFact {
+    parent: str,
+}
+
+struct Facts {
+    execs: Vec<ExecFact>,
+    installs: Vec<InstallFact>,
+    emissions: Vec<EmissionFact>,
+    emission_input_seen: bool,
+}
+
+pub fn facts_from_scan(text: str, move facts: Facts) -> Facts {
+    for line in text.lines() {
+        if line.starts_with("HOOKSCAN account=") {
+            let account = token_after(line, "account")
+            let hash = token_after(line, "hookhash")
+            match (account, hash) {
+                (Option.Some(a), Option.Some(h)) => {
+                    facts.installs.push(InstallFact { account: a, hookhash: h })
+                }
+                _ => {}
+            }
+        }
+    }
+    facts
+}
+
+pub fn facts_from_emission(text: str, move facts: Facts) -> Facts {
+    for line in text.lines() {
+        if line.starts_with("EMISSION parent=") {
+            facts.emission_input_seen = true
+            match token_after(line, "emit_parent") {
+                Option.Some(p) => {
+                    facts.emissions.push(EmissionFact { parent: p })
+                }
+                Option.None => {}
+            }
+        }
+    }
+    facts
+}
+
+// ---------------------------------------------------------------------
+// Facts from a tx response (account-history facts).
+// ---------------------------------------------------------------------
+
+@derive(std.Json)
+struct HookExecution {
+    HookAccount: Option<str>,
+    HookEmitCount: Option<u64>,
+    HookHash: Option<str>,
+    HookResult: Option<u64>,
+    HookReturnString: Option<str>,
+}
+
+@derive(std.Json)
+struct HookExecutionWrap {
+    HookExecution: HookExecution,
+}
+
+@derive(std.Json)
+struct TxMeta {
+    HookExecutions: Option<Vec<HookExecutionWrap>>,
+    TransactionResult: Option<str>,
+}
+
+@derive(std.Json)
+struct TxResult {
+    error: Option<str>,
+    hash: Option<str>,
+    ledger_index: Option<u64>,
+    meta: Option<TxMeta>,
+}
+
+@derive(std.Json)
+struct TxResponse {
+    result: TxResult,
+}
+
+pub fn facts_from_tx(text: str, move facts: Facts) -> (Facts, bool) {
+    let decoded: Option<TxResponse> = try {
+        .Some(std.json.decode<TxResponse>(text.trim())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match decoded {
+        Option.None => (facts, false),
+        Option.Some(resp) => {
+            let r = resp.result
+            let txhash = r.hash ?? ""
+            let ledger = r.ledger_index ?? 0
+            match r.meta {
+                Option.Some(m) => {
+                    let execs = m.HookExecutions ?? []
+                    for w in execs {
+                        let e = w.HookExecution.clone()
+                        facts.execs.push(ExecFact {
+                            account: e.HookAccount ?? "",
+                            hookhash: e.HookHash ?? "",
+                            ledger: ledger,
+                            result: e.HookResult ?? 0,
+                            return_text: text_render(e.HookReturnString ?? ""),
+                            txhash: txhash.clone(),
+                        })
+                    }
+                }
+                Option.None => {}
+            }
+            (facts, true)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Windows.
+// ---------------------------------------------------------------------
+
+struct Window {
+    id: str,
+    account: str,
+    hookhash: str,
+    from_ledger: u64,
+    to_ledger: u64,
+    expect: str,
+}
+
+pub fn parse_windows(text: str) -> (Vec<Window>, u64) {
+    let out: Vec<Window> = []
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.len() > 0 && line.byte(0) != 35 {
+            if !line.starts_with("window ") {
+                return (out, i + 1)
+            }
+            let id = second_token(line)
+            let account = token_after(line, "account")
+            let hash = token_after(line, "hookhash")
+            let from_s = token_after(line, "from_ledger")
+            let to_s = token_after(line, "to_ledger")
+            let expect = token_after(line, "expect")
+            match (id, account, hash, from_s, to_s, expect) {
+                (Option.Some(wid), Option.Some(a), Option.Some(h), Option.Some(f), Option.Some(t), Option.Some(e)) => {
+                    let from = parse_u64(f)
+                    let to = parse_u64(t)
+                    match (from, to) {
+                        (Option.Some(fv), Option.Some(tv)) => {
+                            if (e != "fired" && e != "silent") || fv > tv {
+                                return (out, i + 1)
+                            }
+                            out.push(Window { id: wid, account: a, hookhash: h, from_ledger: fv, to_ledger: tv, expect: e })
+                        }
+                        _ => return (out, i + 1),
+                    }
+                }
+                _ => return (out, i + 1),
+            }
+        }
+        i = i + 1
+    }
+    (out, 0)
+}
+
+priv fn second_token(line: str) -> Option<str> {
+    let sp = find_sub(line, " ")
+    match sp {
+        Option.None => Option<str>.None,
+        Option.Some(i) => {
+            let rest = line[i + 1..line.len()]
+            let sp2 = find_or_end(rest, " ")
+            Option<str>.Some(rest[0..sp2].clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// The judgement.
+// ---------------------------------------------------------------------
+
+pub fn judge(w: Window, facts: Facts) -> str {
+    let installed = false
+    for f in facts.installs {
+        if f.account == w.account && f.hookhash == w.hookhash { installed = true }
+    }
+    let in_window: Option<ExecFact> = Option<ExecFact>.None
+    let before: Option<ExecFact> = Option<ExecFact>.None
+    let after: Option<ExecFact> = Option<ExecFact>.None
+    for e in facts.execs {
+        if e.account == w.account && e.hookhash == w.hookhash {
+            if e.ledger >= w.from_ledger && e.ledger <= w.to_ledger {
+                if in_window is .None { in_window = Option<ExecFact>.Some(e.clone()) }
+            } else if e.ledger < w.from_ledger {
+                if before is .None { before = Option<ExecFact>.Some(e.clone()) }
+            } else {
+                if after is .None { after = Option<ExecFact>.Some(e.clone()) }
+            }
+        }
+    }
+    match in_window {
+        Option.Some(e) => {
+            let emissions = if !facts.emission_input_seen {
+                "unknown"
+            } else {
+                let n: u64 = 0
+                for em in facts.emissions {
+                    if em.parent == e.txhash { n = n + 1 }
+                }
+                "${n}"
+            }
+            let claim = if w.expect == "fired" { "holds" } else { "fails" }
+            "SENTINEL window=${w.id} account=${w.account} verdict=FIRED evidence=${e.txhash}@${e.ledger} result=${e.result} return=\"${e.return_text}\" emissions=${emissions} claim=${claim}"
+        }
+        Option.None => {
+            match (before, after) {
+                (Option.Some(b), Option.Some(a)) => {
+                    if installed {
+                        let claim = if w.expect == "silent" { "holds" } else { "fails" }
+                        "SENTINEL window=${w.id} account=${w.account} verdict=SILENT evidence=bracket ${b.txhash}@${b.ledger}..${a.txhash}@${a.ledger} claim=${claim}"
+                    } else {
+                        "SENTINEL window=${w.id} account=${w.account} verdict=UNPROVEN evidence=bracket-facts-without-installation-fact claim=unproven"
+                    }
+                }
+                _ => {
+                    let why = if !installed {
+                        "no-installation-fact,no-bracketing-executions"
+                    } else if facts.execs.len() == 0 {
+                        "installation-fact-only,no-execution-facts"
+                    } else {
+                        "installation-fact,no-bracketing-executions"
+                    }
+                    "SENTINEL window=${w.id} account=${w.account} verdict=UNPROVEN evidence=${why} claim=unproven"
+                }
+            }
+        }
+    }
+}
+
+pub fn render(windows: Vec<Window>, facts: Facts) -> (str, u8) {
+    let lines: Vec<str> = []
+    let fired: u64 = 0
+    let silent: u64 = 0
+    let unproven: u64 = 0
+    let code: u8 = 0
+    for w in windows {
+        let line = judge(w, facts)
+        if line.contains("verdict=FIRED") { fired = fired + 1 }
+        if line.contains("verdict=SILENT") { silent = silent + 1 }
+        if line.contains("verdict=UNPROVEN") { unproven = unproven + 1 }
+        if line.contains("claim=fails") { code = 1 }
+        lines.push(line)
+    }
+    lines.push("SENTINEL_TOTAL fired=${fired} silent=${silent} unproven=${unproven}")
+    let out = ""
+    for l in lines {
+        out.push(l)
+        out.push("\n")
+    }
+    (out, code)
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3 || args[0] != "check" || args.len() > 18 {
+            std.sys.Stdio.write_out("SENTINEL_ERROR usage\n")?
+            2
+        } else {
+            let win_text = std.sys.Fs.read_text(args[1])?
+            if win_text.len() > 1_048_576 {
+                std.sys.Stdio.write_out("SENTINEL_ERROR error=too_large\n")?
+                2
+            } else {
+                let (windows, bad_line) = parse_windows(win_text)
+                if bad_line > 0 {
+                    std.sys.Stdio.write_out("SENTINEL_ERROR line=${bad_line}\n")?
+                    2
+                } else {
+                    let facts = Facts { execs: [], installs: [], emissions: [], emission_input_seen: false }
+                    let failed = false
+                    let i: u64 = 2
+                    while i < args.len() {
+                        let text = std.sys.Fs.read_text(args[i])?
+                        if text.len() > 1_048_576 {
+                            failed = true
+                        } else if args[i].ends_with(".json") {
+                            let (f2, ok) = facts_from_tx(text, move facts)
+                            facts = f2
+                            if !ok { failed = true }
+                        } else if text.contains("HOOKSCAN account=") {
+                            facts = facts_from_scan(text, move facts)
+                        } else if text.contains("EMISSION parent=") {
+                            facts = facts_from_emission(text, move facts)
+                        } else {
+                            failed = true
+                        }
+                        i = i + 1
+                    }
+                    if failed {
+                        std.sys.Stdio.write_out("SENTINEL_ERROR error=bad_evidence\n")?
+                        2
+                    } else {
+                        let (out, code) = render(windows, facts)
+                        std.sys.Stdio.write_out(out)?
+                        code
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------
+
+priv fn mk_window(expect: str) -> Window {
+    Window { id: "w1", account: "rA", hookhash: "H1", from_ledger: 10, to_ledger: 20, expect: expect.clone() }
+}
+
+test "an in-window execution renders FIRED naming its facts" {
+    let facts = Facts {
+        execs: [ExecFact { account: "rA", hookhash: "H1", ledger: 15, result: 2, return_text: "kill switch on", txhash: "TX1" }],
+        installs: [InstallFact { account: "rA", hookhash: "H1" }],
+        emissions: [], emission_input_seen: false,
+    }
+    let line = judge(mk_window("fired"), facts)
+    assert line == "SENTINEL window=w1 account=rA verdict=FIRED evidence=TX1@15 result=2 return=\"kill switch on\" emissions=unknown claim=holds"
+}
+
+test "bracketing executions over an installation render SILENT" {
+    let facts = Facts {
+        execs: [
+            ExecFact { account: "rA", hookhash: "H1", ledger: 5, result: 3, return_text: "ok", txhash: "TX0" },
+            ExecFact { account: "rA", hookhash: "H1", ledger: 25, result: 3, return_text: "ok", txhash: "TX2" },
+        ],
+        installs: [InstallFact { account: "rA", hookhash: "H1" }],
+        emissions: [], emission_input_seen: false,
+    }
+    let line = judge(mk_window("silent"), facts)
+    assert line == "SENTINEL window=w1 account=rA verdict=SILENT evidence=bracket TX0@5..TX2@25 claim=holds"
+}
+
+test "an installation fact alone renders UNPROVEN, never SILENT" {
+    let facts = Facts {
+        execs: [], installs: [InstallFact { account: "rA", hookhash: "H1" }],
+        emissions: [], emission_input_seen: false,
+    }
+    let line = judge(mk_window("fired"), facts)
+    assert line == "SENTINEL window=w1 account=rA verdict=UNPROVEN evidence=installation-fact-only,no-execution-facts claim=unproven"
+}
+
+test "emissions join to a firing by parent" {
+    let facts = Facts {
+        execs: [ExecFact { account: "rA", hookhash: "H1", ledger: 15, result: 3, return_text: "split sent", txhash: "TX1" }],
+        installs: [InstallFact { account: "rA", hookhash: "H1" }],
+        emissions: [EmissionFact { parent: "TX1" }, EmissionFact { parent: "TX1" }, EmissionFact { parent: "TX9" }],
+        emission_input_seen: true,
+    }
+    let line = judge(mk_window("fired"), facts)
+    assert line.contains("emissions=2")
+}
+
+test "the windows parser names a malformed line" {
+    let (_, bad) = parse_windows("window w1 account=rA hookhash=H from_ledger=9 to_ledger=3 expect=fired\n")
+    assert bad == 1
+    let (ws, bad2) = parse_windows("# c\nwindow w1 account=rA hookhash=H from_ledger=3 to_ledger=9 expect=silent\n")
+    assert bad2 == 0
+    assert ws.len() == 1
+}
+
+test "return strings decode from hex" {
+    assert text_render("6B696C6C20737769746368206F6E") == "kill switch on"
+    assert text_render("00FF") == "hex:00FF"
+}

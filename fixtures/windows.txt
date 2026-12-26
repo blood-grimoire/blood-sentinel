@@ -1,0 +1,7 @@
+# Observation windows over the court's accounts, built from the
+# hookcraft logs' known firing and non-firing events.
+# window <id> account=<a> hookhash=<H> from_ledger=<n> to_ledger=<n> expect=<fired|silent>
+window ribcage-killswitch account=rLDg9iqtNWSMhZJEr89TWLKsesKP5bTNqj hookhash=AE6321FD0FA9E514468B1659657C2849066AA7A24B2C6E35C3E02D98B91B4248 from_ledger=15237870 to_ledger=15237872 expect=fired
+window s4-quiet-ledger account=rEqGQnc41DGxMvKiNF6Quh9oWKjfBKQtps hookhash=0DEB58950D262747756051A6A7999FF236D5A4D176CF3AFDB34ADCD3C1BA58DA from_ledger=15234603 to_ledger=15234603 expect=silent
+window pulse-unobserved account=rJDxdW4oex8KsgPbb3bBSd9XwYWGrCCAJR hookhash=E664FE3112538E519AFCFE31A29613EB4A8E6A2DEDFDBB5963136F0FB4F79E99 from_ledger=15238161 to_ledger=15239000 expect=fired
+window transfusion-split account=rNJCXchxURSZVwwVgc3eJXoNn5GZsHmFAX hookhash=9026F52E3CD2EEED604854AACCFC376E8883A34A135D9BE0D9845BA77A6E89BF from_ledger=15238372 to_ledger=15238372 expect=fired

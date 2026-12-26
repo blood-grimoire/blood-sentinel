@@ -1,0 +1,5 @@
+Package {
+    name: "blood-sentinel"
+    version: "0.1.0"
+    entry: "blood_sentinel.main"
+}

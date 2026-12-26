@@ -1,0 +1,37 @@
+name: blood-sentinel
+version: 0.1.0
+status: cast
+purpose: Evaluate expected Hook observation windows — when a Hook should have fired, and whether the ledger shows that it did — by composing Blood Hookscan and Blood Emission outputs with HookExecution facts from transaction metadata, under a composition discipline that renders UNPROVEN whenever the evidence is incomplete.
+stance: open-local
+capabilities:
+  - std.sys.Fs
+  - std.sys.Stdio
+declared_vs_enforced:
+  declared: this spell's own Fs reads of the named input files and Stdio; the package carries no dependencies
+  enforced: each input file is refused above 1,048,576 bytes; at most 16 evidence files per run; a malformed window line names its line and exits 2; an unclassifiable evidence file refuses the run as bad_evidence; the verdict rules are mechanical — FIRED requires an in-window HookExecution fact, SILENT requires bracketing executions over a proven installation, everything else renders UNPROVEN; the spell's code expresses no network, transaction, signature, or submission path
+prohibited:
+  - signing
+  - transaction_submission
+  - network_access
+  - verdicts_beyond_the_evidence (a window whose evidence is incomplete renders UNPROVEN, never FIRED or SILENT)
+  - retries
+deterministic: true
+inputs:
+  argv: "check <windows-file> <evidence...>"
+outputs:
+  stdout: SENTINEL verdict lines naming their input facts, and a SENTINEL_TOTAL line, or a SENTINEL_ERROR line
+  exit_code: 0 when every claim holds or stands unproven, 1 when a verdict contradicts its window's claim, 2 on a malformed input or usage
+limits:
+  input_bytes: 1048576 per file, enforced before judgement
+  evidence_files_per_run: 16
+  requests_per_run: 0
+verification:
+  unit_tests: { required: true, result: "pass, 6 of 6 (FIRED naming its facts, SILENT over a bracket, UNPROVEN over an installation fact alone, the emission join by parent, the windows parser's line naming, hex return-text decoding)" }
+  negative_tests: { required: true, result: "pass, a claim of fired over the quiet ledger renders SILENT with claim=fails and exit 1; bad window, bad evidence, and usage refusals in the cross-check; the UNPROVEN verdict is itself the negative discipline — incomplete evidence never renders FIRED or SILENT" }
+  property_tests: { required: true, result: "pass, the cross-check's Python judgement agrees with the Blood judgement on the recorded evidence set and on the live-rebuilt evidence set" }
+  independent_implementation: { required: true, result: "pass, sentinel.py agrees on 6 of 6 cases including the live rebuild, with the three window verdicts differing correctly: ribcage-killswitch FIRED (result 2, return 'kill switch on'), s4-quiet-ledger SILENT (bracketed 15234602..15234604), pulse-unobserved UNPROVEN (installation fact only), plus transfusion-split FIRED with emissions=2" }
+  independent_review: { required: true, result: pending }
+proof_tier: composition (inputs are Hookscan and Emission outputs and recorded tx responses; the live proof rebuilds the evidence set from fresh node reads through the cast upstream binaries)
+communion:
+  speaks_to: [COM-03, COM-06, COM-07, COM-11]
+  gates_passed: none — the COM battery stands 0/12
